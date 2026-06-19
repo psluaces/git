@@ -116,6 +116,115 @@ test_expect_success '--geometric with small-pack rollup' '
 	)
 '
 
+test_expect_success '--geometric prints repack events' '
+	git init geometric &&
+	test_when_finished "rm -fr geometric" &&
+	(
+		cd geometric &&
+
+		test_commit_bulk --start=1 1 &&
+		test_commit_bulk --start=2 1 &&
+		find $objdir/pack -name "*.pack" |
+			sed -e "s/.*pack-//" -e "s/\\.pack$//" |
+			sort >input-shas &&
+		test_commit_bulk --start=3 4 &&
+		test_commit_bulk --start=7 8 &&
+
+		git repack --geometric 2 -d --print-repack-events >out &&
+
+		grep "^repack " out >events &&
+		test_line_count = 1 events &&
+		sed -n "s/^repack \\(.*\\) into .*/\\1/p" events |
+			tr " " "\\n" |
+			sort >actual-input-shas &&
+		test_cmp input-shas actual-input-shas &&
+		sed -n "s/^repack .* into \\(.*\\)$/\\1/p" events |
+			tr " " "\\n" >output-shas &&
+		test_line_count = 1 output-shas &&
+		while read sha
+		do
+			test_path_is_file "$objdir/pack/pack-$sha.pack" || exit 1
+		done <output-shas
+	)
+'
+
+test_expect_success '--geometric can use caller-provided pack order' '
+	git init geometric-order &&
+	test_when_finished "rm -fr geometric-order" &&
+	(
+		cd geometric-order &&
+
+		test_commit_bulk --start=1 1 &&
+		find $objdir/pack -name "*.pack" -exec basename {} \; >small-1 &&
+		test_commit_bulk --start=2 1 &&
+		find $objdir/pack -name "*.pack" -exec basename {} \; |
+			grep -v -f small-1 >small-2 &&
+		test_commit_bulk --start=3 4 &&
+		find $objdir/pack -name "*.pack" -exec basename {} \; |
+			grep -v -f small-1 |
+			grep -v -f small-2 >medium &&
+		test_commit_bulk --start=7 8 &&
+
+		{
+			cat medium &&
+			cat small-1
+		} >pack-order &&
+
+		git repack --geometric 2 -d --print-repack-events \
+			--geometric-pack-order=- <pack-order >out &&
+
+		grep "^repack " out >events &&
+		test_line_count = 1 events &&
+		sed -n "s/^repack \\(.*\\) into .*/\\1/p" events >actual-inputs &&
+		sed -e "s/^pack-//" -e "s/\\.pack$//" pack-order |
+			tr "\\n" " " |
+			sed "s/ $//" >expect-inputs &&
+		echo >>expect-inputs &&
+		test_cmp expect-inputs actual-inputs &&
+		sed -n "s/^repack .* into \\(.*\\)$/\\1/p" events |
+			tr " " "\\n" >output-shas &&
+		test_line_count = 1 output-shas &&
+		while read sha
+		do
+			test_path_is_file "$objdir/pack/pack-$sha.pack" || exit 1
+		done <output-shas &&
+		git fsck
+	)
+'
+
+test_expect_success '--geometric validates duplicate caller-provided pack order' '
+	git init geometric-order-validation &&
+	test_when_finished "rm -fr geometric-order-validation" &&
+	(
+		cd geometric-order-validation &&
+
+		test_commit one &&
+		git repack -d &&
+		find $objdir/pack -name "*.pack" -exec basename {} \; >pack-order &&
+		cat pack-order pack-order >duplicate-order &&
+		test_must_fail git repack --geometric 2 \
+			--geometric-pack-order=- <duplicate-order 2>err &&
+		test_grep "appears multiple times" err &&
+
+		test_must_fail git repack --geometric 2 \
+			--geometric-pack-order=does-not-exist 2>err &&
+		test_grep "does-not-exist" err &&
+
+		printf "pack-%040d.pack\\n" 0 >missing-order &&
+		git repack --geometric 2 \
+			--geometric-pack-order=missing-order >out &&
+		test_grep "Nothing new to pack" out &&
+
+		while read sha
+		do
+			touch "$objdir/pack/${sha%.pack}.keep" || exit 1
+		done <pack-order &&
+		git repack --geometric 2 \
+			--geometric-pack-order=pack-order >out &&
+		test_grep "Nothing new to pack" out
+	)
+'
+
 test_expect_success '--geometric with small- and large-pack rollup' '
 	git init geometric &&
 	test_when_finished "rm -fr geometric" &&
@@ -274,7 +383,18 @@ test_expect_success '--geometric with pack.packSizeLimit' '
 		#   - another containing object "bar",
 		#   - a final pack containing the commit and tree objects
 		#     (identical to p2 above)
-		git repack --geometric 2 -d --max-pack-size=1048576 &&
+		git repack --geometric 2 -d --max-pack-size=1048576 \
+			--print-repack-events >out &&
+		grep "^repack " out >events &&
+		test_line_count = 1 events &&
+		printf "%s\n%s\n" "$p1" "$p2" | sort >expect-inputs &&
+		sed -n "s/^repack \\(.*\\) into .*/\\1/p" events |
+			tr " " "\\n" |
+			sort >actual-inputs &&
+		test_cmp expect-inputs actual-inputs &&
+		sed -n "s/^repack .* into \\(.*\\)$/\\1/p" events |
+			tr " " "\\n" >outputs &&
+		test_line_count = 3 outputs &&
 
 		# Ensure `repack` can detect that the third pack it wrote
 		# (containing just the tree and commit objects) was identical to
@@ -283,6 +403,65 @@ test_expect_success '--geometric with pack.packSizeLimit' '
 		#
 		# If `repack` fails to do that, we will incorrectly delete p2,
 		# causing object corruption.
+		git fsck
+	)
+'
+
+test_expect_success '--geometric rolls back new packs on MIDX failure' '
+	git init rollback &&
+	test_when_finished "rm -fr rollback" &&
+	(
+		cd rollback &&
+
+		test_commit_bulk --start=1 1 &&
+		test_commit_bulk --start=2 1 &&
+		test_commit_bulk --start=3 4 &&
+		test_commit_bulk --start=7 8 &&
+
+		find $packdir -type f -name "pack-*" | sort >expect &&
+		>"$midx.lock" &&
+
+		test_must_fail git repack --geometric=2 -d --write-midx \
+			--write-bitmap-index 2>err &&
+		test_grep "multi-pack-index.lock" err &&
+
+		find $packdir -type f -name "pack-*" | sort >actual &&
+		test_cmp expect actual
+	)
+'
+
+test_expect_success '--geometric rollback retains pre-existing output packs' '
+	git init pack-rewrite-rollback &&
+	test_when_finished "rm -fr pack-rewrite-rollback" &&
+	(
+		cd pack-rewrite-rollback &&
+
+		test-tool genrandom foo 1048576 >foo &&
+		test-tool genrandom bar 1048576 >bar &&
+
+		git add foo bar &&
+		test_tick &&
+		git commit -m base &&
+
+		git rev-parse HEAD:foo HEAD:bar >p1.objects &&
+		git rev-parse HEAD HEAD^{tree} >p2.objects &&
+
+		p1="$(git pack-objects $packdir/pack <p1.objects)" &&
+		p2="$(git pack-objects $packdir/pack <p2.objects)" &&
+		git prune-packed &&
+
+		find $packdir -type f -name "pack-*" | sort >expect &&
+		>"$midx.lock" &&
+
+		test_must_fail git repack --geometric=2 -d \
+			--max-pack-size=1048576 --write-midx \
+			--write-bitmap-index 2>err &&
+		test_grep "multi-pack-index.lock" err &&
+
+		find $packdir -type f -name "pack-*" | sort >actual &&
+		test_cmp expect actual &&
+		test_path_is_file $packdir/pack-$p1.pack &&
+		test_path_is_file $packdir/pack-$p2.pack &&
 		git fsck
 	)
 '
@@ -521,6 +700,10 @@ test_expect_success 'geometric repack works with promisor packs' '
 
 		ls .git/objects/pack/*.pack >packs-before &&
 		test_line_count = 8 packs-before &&
+		test_must_fail git repack --geometric=2 -d \
+			--print-repack-events >promisor-out 2>promisor-err &&
+		test_grep "cannot be used when repacking promisor packs" promisor-err &&
+		test_grep ! "^repack " promisor-out &&
 		git repack --geometric=2 -d &&
 		ls .git/objects/pack/*.pack >packs-after &&
 		test_line_count = 5 packs-after &&

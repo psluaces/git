@@ -4,6 +4,7 @@
 #include "builtin.h"
 #include "config.h"
 #include "environment.h"
+#include "hex.h"
 #include "parse-options.h"
 #include "path.h"
 #include "run-command.h"
@@ -97,6 +98,78 @@ static int repack_config(const char *var, const char *value,
 	return git_default_config(var, value, ctx, cb);
 }
 
+static void add_pack_names_from_list(struct string_list *names,
+				     const struct string_list *packs)
+{
+	struct string_list_item *item;
+
+	for_each_string_list_item(item, packs)
+		string_list_insert(names, item->string);
+}
+
+static void populate_pack_names(struct existing_packs *existing,
+				struct string_list *names)
+{
+	add_pack_names_from_list(names, &existing->kept_packs);
+	add_pack_names_from_list(names, &existing->non_kept_packs);
+	add_pack_names_from_list(names, &existing->cruft_packs);
+}
+
+static void remove_new_packs(struct repository *repo, const char *packdir,
+			     struct string_list *names,
+			     struct string_list *existing_pack_names)
+{
+	struct string_list_item *item;
+	struct strbuf buf = STRBUF_INIT;
+
+	for_each_string_list_item(item, names) {
+		strbuf_reset(&buf);
+		strbuf_addf(&buf, "pack-%s", item->string);
+
+		if (string_list_has_string(existing_pack_names, buf.buf))
+			continue;
+
+		repack_remove_redundant_pack(repo, packdir, buf.buf);
+	}
+
+	strbuf_release(&buf);
+}
+
+static void read_geometric_pack_order(FILE *fp, const char *source,
+				      int close_file, struct string_list *pack_order)
+{
+	struct strbuf line = STRBUF_INIT;
+
+	while (strbuf_getline(&line, fp) != EOF) {
+		strbuf_trim(&line);
+		if (!line.len)
+			continue;
+
+		if (unsorted_string_list_has_string(pack_order, line.buf))
+			die(_("pack '%s' appears multiple times in pack order input '%s'"),
+			    line.buf, source);
+		string_list_append(pack_order, line.buf);
+	}
+
+	if (ferror(fp))
+		die_errno(_("error reading pack order input '%s'"), source);
+	if (close_file && fclose(fp))
+		die_errno(_("error closing pack order input '%s'"), source);
+	if (!pack_order->nr)
+		die(_("pack order input '%s' must list at least one pack"), source);
+
+	strbuf_release(&line);
+}
+
+static void read_geometric_pack_order_arg(const char *path,
+					  struct string_list *pack_order)
+{
+	if (!strcmp(path, "-"))
+		read_geometric_pack_order(stdin, "stdin", 0, pack_order);
+	else
+		read_geometric_pack_order(xfopen(path, "r"), path, 1, pack_order);
+}
+
 int cmd_repack(int argc,
 	       const char **argv,
 	       const char *prefix,
@@ -105,11 +178,16 @@ int cmd_repack(int argc,
 	struct child_process cmd = CHILD_PROCESS_INIT;
 	struct string_list_item *item;
 	struct string_list names = STRING_LIST_INIT_DUP;
+	struct string_list existing_pack_names = STRING_LIST_INIT_DUP;
+	struct string_list repack_event_inputs = STRING_LIST_INIT_DUP;
+	struct string_list repack_event_outputs = STRING_LIST_INIT_DUP;
+	struct string_list geometric_pack_order = STRING_LIST_INIT_DUP;
 	struct existing_packs existing = EXISTING_PACKS_INIT;
 	struct pack_geometry geometry = { 0 };
 	struct tempfile *refs_snapshot = NULL;
 	int i, ret;
 	int show_progress;
+	int rollback_new_packs = 0;
 
 	/* variables to be filled by option parsing */
 	struct repack_config_ctx config_ctx;
@@ -127,7 +205,9 @@ int cmd_repack(int argc,
 	const char *opt_window_memory = NULL;
 	const char *opt_depth = NULL;
 	const char *opt_threads = NULL;
+	const char *geometric_pack_order_file = NULL;
 	unsigned long combine_cruft_below_size = 0ul;
+	int print_repack_events = 0;
 
 	struct option builtin_repack_options[] = {
 		OPT_BIT('a', NULL, &pack_everything,
@@ -185,6 +265,10 @@ int cmd_repack(int argc,
 				N_("do not repack this pack")),
 		OPT_INTEGER('g', "geometric", &geometry.split_factor,
 			    N_("find a geometric progression with factor <N>")),
+		OPT_FILENAME(0, "geometric-pack-order", &geometric_pack_order_file,
+			     N_("read geometric pack order from file")),
+		OPT_BOOL(0, "print-repack-events", &print_repack_events,
+			 N_("print geometric repack input/output pack hashes")),
 		OPT_BOOL('m', "write-midx", &write_midx,
 			   N_("write a multi-pack index of the resulting packs")),
 		OPT_STRING(0, "expire-to", &expire_to, N_("dir"),
@@ -219,6 +303,8 @@ int cmd_repack(int argc,
 
 	if (pack_everything & PACK_CRUFT)
 		pack_everything |= ALL_INTO_ONE;
+	if (geometric_pack_order_file && !geometry.split_factor)
+		die(_("option '%s' requires '%s'"), "--geometric-pack-order", "--geometric");
 
 	if (write_bitmaps < 0) {
 		if (!write_midx &&
@@ -263,13 +349,25 @@ int cmd_repack(int argc,
 
 	existing.repo = repo;
 	existing_packs_collect(&existing, &keep_pack_list);
+	populate_pack_names(&existing, &existing_pack_names);
 
 	if (geometry.split_factor) {
 		if (pack_everything)
 			die(_("options '%s' and '%s' cannot be used together"), "--geometric", "-A/-a");
 		pack_geometry_init(&geometry, &existing, &po_args);
+		if (geometric_pack_order_file) {
+			read_geometric_pack_order_arg(geometric_pack_order_file,
+						      &geometric_pack_order);
+			pack_geometry_reorder_by_pack_order(&geometry,
+							    &geometric_pack_order);
+		}
 		pack_geometry_split(&geometry);
+		if (print_repack_events && geometry.promisor_split)
+			die(_("option '%s' cannot be used when repacking promisor packs"),
+			    "--print-repack-events");
 	}
+	if (print_repack_events && !geometry.split_factor)
+		die(_("option '%s' requires '%s'"), "--print-repack-events", "--geometric");
 
 	prepare_pack_objects(&cmd, &po_args, packtmp);
 
@@ -395,10 +493,21 @@ int cmd_repack(int argc,
 			.destination = packdir,
 			.packtmp = packtmp,
 		};
+		size_t names_before_pack_objects = names.nr;
+		size_t j;
 		ret = finish_pack_objects_cmd(repo->hash_algo, &opts, &cmd,
 					      &names);
 		if (ret)
 			goto cleanup;
+		if (print_repack_events && geometry.split) {
+			for (i = 0; i < geometry.split; i++)
+				string_list_append(&repack_event_inputs,
+						   hash_to_hex_algop(geometry.pack[i]->hash,
+								     repo->hash_algo));
+			for (j = names_before_pack_objects; j < names.nr; j++)
+				string_list_append(&repack_event_outputs,
+						   names.items[j].string);
+		}
 	}
 
 	if (!names.nr) {
@@ -514,7 +623,20 @@ int cmd_repack(int argc,
 	for_each_string_list_item(item, &names)
 		generated_pack_install(item->util, item->string, packdir,
 				       packtmp);
+	rollback_new_packs = 1;
 	/* End of pack replacement. */
+
+	if (print_repack_events &&
+	    repack_event_inputs.nr &&
+	    repack_event_outputs.nr) {
+		printf("repack");
+		for_each_string_list_item(item, &repack_event_inputs)
+			printf(" %s", item->string);
+		printf(" into");
+		for_each_string_list_item(item, &repack_event_outputs)
+			printf(" %s", item->string);
+		printf("\n");
+	}
 
 	if (delete_redundant && pack_everything & ALL_INTO_ONE)
 		existing_packs_mark_for_deletion(&existing, &names);
@@ -537,10 +659,15 @@ int cmd_repack(int argc,
 			goto cleanup;
 	}
 
+	if (!delete_redundant)
+		rollback_new_packs = 0;
+
 	odb_reprepare(repo->objects);
 
 	if (delete_redundant) {
 		int opts = 0;
+
+		rollback_new_packs = 0;
 		existing_packs_remove_redundant(&existing, packdir);
 
 		if (geometry.split_factor)
@@ -569,7 +696,14 @@ int cmd_repack(int argc,
 	}
 
 cleanup:
+	if (ret && rollback_new_packs)
+		remove_new_packs(repo, packdir, &names,
+				 &existing_pack_names);
 	string_list_clear(&keep_pack_list, 0);
+	string_list_clear(&existing_pack_names, 0);
+	string_list_clear(&repack_event_inputs, 0);
+	string_list_clear(&repack_event_outputs, 0);
+	string_list_clear(&geometric_pack_order, 0);
 	string_list_clear(&names, 1);
 	existing_packs_release(&existing);
 	pack_geometry_release(&geometry);
